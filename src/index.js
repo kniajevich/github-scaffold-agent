@@ -1,4 +1,5 @@
 import { Octokit } from "@octokit/rest";
+import { buildHandoffMarkdown, fetchLatestFailedRun } from "./handoff.js";
 
 const HTML_UI = `<!DOCTYPE html>
 <html lang="en">
@@ -51,6 +52,81 @@ async function sendCommit() {
 </body>
 </html>`;
 
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" }
+  });
+}
+
+async function commitFiles(octokit, owner, repo, branch, message, files) {
+  const targetBranch = branch || "main";
+  const refData = await octokit.rest.git.getRef({ owner, repo, ref: `heads/${targetBranch}` });
+  const latestCommitSha = refData.data.object.sha;
+
+  const commitData = await octokit.rest.git.getCommit({ owner, repo, commit_sha: latestCommitSha });
+  const baseTreeSha = commitData.data.tree.sha;
+
+  const treeItems = [];
+  for (const file of files) {
+    const blobData = await octokit.rest.git.createBlob({
+      owner,
+      repo,
+      content: file.content,
+      encoding: "utf-8"
+    });
+    treeItems.push({
+      path: file.path,
+      mode: "100644",
+      type: "blob",
+      sha: blobData.data.sha
+    });
+  }
+
+  const newTree = await octokit.rest.git.createTree({
+    owner,
+    repo,
+    base_tree: baseTreeSha,
+    tree: treeItems
+  });
+
+  const newCommit = await octokit.rest.git.createCommit({
+    owner,
+    repo,
+    message: message || "chore: batch update via scaffold agent",
+    tree: newTree.data.sha,
+    parents: [latestCommitSha]
+  });
+
+  await octokit.rest.git.updateRef({
+    owner,
+    repo,
+    ref: `heads/${targetBranch}`,
+    sha: newCommit.data.sha
+  });
+
+  return {
+    commit: newCommit.data.sha,
+    files_pushed: files.length,
+    url: `https://github.com/${owner}/${repo}/commit/${newCommit.data.sha}`
+  };
+}
+
+async function readExistingFile(octokit, owner, repo, path, ref) {
+  try {
+    const res = await octokit.rest.repos.getContent({ owner, repo, path, ref });
+    if (!res.data || Array.isArray(res.data) || res.data.type !== "file" || !res.data.content) {
+      return "";
+    }
+    const binary = atob(res.data.content.replace(/\n/g, ""));
+    const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch (err) {
+    if (err?.status === 404) return "";
+    throw err;
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -61,73 +137,91 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/api/commit") {
       try {
-        const { repo, message, files } = await request.json();
+        const { repo, message, files, branch } = await request.json();
         if (!repo || !files || !Array.isArray(files) || files.length === 0) {
-          return new Response(JSON.stringify({ error: "Invalid payload: repo and files array required" }), { status: 400 });
+          return jsonResponse({ error: "Invalid payload: repo and files array required" }, 400);
+        }
+
+        const octokit = new Octokit({ auth: env.GITHUB_TOKEN });
+        const owner = env.GITHUB_OWNER || "kniajevich";
+        const result = await commitFiles(octokit, owner, repo, branch, message, files);
+
+        return jsonResponse({ success: true, ...result });
+      } catch (err) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/handoff") {
+      try {
+        const body = await request.json();
+        const {
+          repo,
+          branch = "main",
+          path = "HANDOFF.md",
+          activeTask = "",
+          greenSummary = "",
+          logTail = "",
+          commit = false,
+          message
+        } = body || {};
+
+        if (!repo) {
+          return jsonResponse({ error: "Invalid payload: repo is required" }, 400);
         }
 
         const octokit = new Octokit({ auth: env.GITHUB_TOKEN });
         const owner = env.GITHUB_OWNER || "kniajevich";
 
-        // 1. Get branch reference
-        const refData = await octokit.rest.git.getRef({ owner, repo, ref: "heads/main" });
-        const latestCommitSha = refData.data.object.sha;
+        const existingMd = await readExistingFile(octokit, owner, repo, path, branch);
+        const runInfo = logTail
+          ? null
+          : await fetchLatestFailedRun(octokit, owner, repo, branch);
 
-        // 2. Get base tree SHA
-        const commitData = await octokit.rest.git.getCommit({ owner, repo, commit_sha: latestCommitSha });
-        const baseTreeSha = commitData.data.tree.sha;
+        const markdown = buildHandoffMarkdown({
+          owner,
+          repo,
+          branch,
+          activeTask,
+          greenSummary,
+          runInfo,
+          logTail: logTail || runInfo?.logTail || "",
+          existingMd
+        });
 
-        // 3. Create Blobs & Tree nodes
-        const treeItems = [];
-        for (const file of files) {
-          const blobData = await octokit.rest.git.createBlob({
-            owner,
-            repo,
-            content: file.content,
-            encoding: "utf-8"
-          });
-          treeItems.push({
-            path: file.path,
-            mode: "100644",
-            type: "blob",
-            sha: blobData.data.sha
+        const files = [{ path, content: markdown }];
+
+        if (!commit) {
+          return jsonResponse({
+            success: true,
+            dry_run: true,
+            commit: false,
+            path,
+            failed_run: runInfo,
+            markdown,
+            suggested_files: files
           });
         }
 
-        // 4. Create new Tree
-        const newTree = await octokit.rest.git.createTree({
+        const commitResult = await commitFiles(
+          octokit,
           owner,
           repo,
-          base_tree: baseTreeSha,
-          tree: treeItems
-        });
+          branch,
+          message || `chore: update ${path} via scaffold agent`,
+          files
+        );
 
-        // 5. Create atomic commit
-        const newCommit = await octokit.rest.git.createCommit({
-          owner,
-          repo,
-          message: message || "chore: batch update via scaffold agent",
-          tree: newTree.data.sha,
-          parents: [latestCommitSha]
-        });
-
-        // 6. Update main branch pointer
-        await octokit.rest.git.updateRef({
-          owner,
-          repo,
-          ref: "heads/main",
-          sha: newCommit.data.sha
-        });
-
-        return new Response(JSON.stringify({
+        return jsonResponse({
           success: true,
-          commit: newCommit.data.sha,
-          files_pushed: files.length,
-          url: `https://github.com/${owner}/${repo}/commit/${newCommit.data.sha}`
-        }), { headers: { "Content-Type": "application/json" } });
-
+          dry_run: false,
+          commit: true,
+          path,
+          failed_run: runInfo,
+          ...commitResult
+        });
       } catch (err) {
-        return new Response(JSON.stringify({ error: err.message }), { status: 500 });
+        return jsonResponse({ error: err.message }, 500);
       }
     }
 
