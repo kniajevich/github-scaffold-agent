@@ -59,7 +59,46 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-async function commitFiles(octokit, owner, repo, branch, message, files) {
+async function readExistingFile(octokit, owner, repo, path, ref) {
+  try {
+    const res = await octokit.rest.repos.getContent({ owner, repo, path, ref });
+    if (!res.data || Array.isArray(res.data) || res.data.type !== "file" || !res.data.content) {
+      return "";
+    }
+    const binary = atob(res.data.content.replace(/\n/g, ""));
+    const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch (err) {
+    if (err?.status === 404) return "";
+    return "";
+  }
+}
+
+async function buildAutoHandoffFile(octokit, owner, repo, branch, message, files) {
+  const existingMd = await readExistingFile(octokit, owner, repo, "HANDOFF.md", branch);
+  let runInfo = null;
+  try {
+    runInfo = await fetchLatestFailedRun(octokit, owner, repo, branch);
+  } catch (_) {
+    runInfo = null;
+  }
+
+  const touchedPaths = files.map((f) => f.path).slice(0, 20).join(", ");
+  const markdown = buildHandoffMarkdown({
+    owner,
+    repo,
+    branch,
+    activeTask: message || "atomic bundle commit",
+    greenSummary: touchedPaths ? `last commit touched: ${touchedPaths}` : "see CI",
+    runInfo,
+    logTail: runInfo?.logTail || "",
+    existingMd
+  });
+
+  return { path: "HANDOFF.md", content: markdown };
+}
+
+async function commitFiles(octokit, owner, repo, branch, message, files, opts = {}) {
   const targetBranch = branch || "main";
   const refData = await octokit.rest.git.getRef({ owner, repo, ref: `heads/${targetBranch}` });
   const latestCommitSha = refData.data.object.sha;
@@ -67,8 +106,24 @@ async function commitFiles(octokit, owner, repo, branch, message, files) {
   const commitData = await octokit.rest.git.getCommit({ owner, repo, commit_sha: latestCommitSha });
   const baseTreeSha = commitData.data.tree.sha;
 
+  const finalFiles = [...files];
+  const isSelfRepo = repo === (opts.selfRepo || "github-scaffold-agent");
+  const hasHandoffAlready = finalFiles.some((f) => f.path === "HANDOFF.md");
+
+  if (!opts.skipHandoff && (!isSelfRepo || opts.forceHandoff) && !hasHandoffAlready) {
+    const handoffFile = await buildAutoHandoffFile(
+      octokit,
+      owner,
+      repo,
+      targetBranch,
+      message,
+      finalFiles
+    );
+    finalFiles.push(handoffFile);
+  }
+
   const treeItems = [];
-  for (const file of files) {
+  for (const file of finalFiles) {
     const blobData = await octokit.rest.git.createBlob({
       owner,
       repo,
@@ -107,24 +162,10 @@ async function commitFiles(octokit, owner, repo, branch, message, files) {
 
   return {
     commit: newCommit.data.sha,
-    files_pushed: files.length,
+    files_pushed: finalFiles.length,
+    handoff_included: finalFiles.some((f) => f.path === "HANDOFF.md"),
     url: `https://github.com/${owner}/${repo}/commit/${newCommit.data.sha}`
   };
-}
-
-async function readExistingFile(octokit, owner, repo, path, ref) {
-  try {
-    const res = await octokit.rest.repos.getContent({ owner, repo, path, ref });
-    if (!res.data || Array.isArray(res.data) || res.data.type !== "file" || !res.data.content) {
-      return "";
-    }
-    const binary = atob(res.data.content.replace(/\n/g, ""));
-    const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
-    return new TextDecoder().decode(bytes);
-  } catch (err) {
-    if (err?.status === 404) return "";
-    throw err;
-  }
 }
 
 export default {
@@ -137,89 +178,23 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/api/commit") {
       try {
-        const { repo, message, files, branch } = await request.json();
+        if (!env.GITHUB_TOKEN) {
+          return jsonResponse({ error: "Missing GITHUB_TOKEN in env" }, 500 });
+        }
+        const { repo, message, files, branch, skip_handoff, force_handoff } = await request.json();
         if (!repo || !files || !Array.isArray(files) || files.length === 0) {
-          return jsonResponse({ error: "Invalid payload: repo and files array required" }, 400);
+          return jsonResponse({ error: "Invalid payload: repo and files array required" }, 400 });
         }
 
         const octokit = new Octokit({ auth: env.GITHUB_TOKEN });
         const owner = env.GITHUB_OWNER || "kniajevich";
-        const result = await commitFiles(octokit, owner, repo, branch, message, files);
+        const result = await commitFiles(octokit, owner, repo, branch, message, files, {
+          selfRepo: env.AGENT_REPO || "github-scaffold-agent",
+          skipHandoff: Boolean(skip_handoff),
+          forceHandoff: Boolean(force_handoff)
+        });
 
         return jsonResponse({ success: true, ...result });
-      } catch (err) {
-        return jsonResponse({ error: err.message }, 500);
-      }
-    }
-
-    if (request.method === "POST" && url.pathname === "/api/handoff") {
-      try {
-        const body = await request.json();
-        const {
-          repo,
-          branch = "main",
-          path = "HANDOFF.md",
-          activeTask = "",
-          greenSummary = "",
-          logTail = "",
-          commit = false,
-          message
-        } = body || {};
-
-        if (!repo) {
-          return jsonResponse({ error: "Invalid payload: repo is required" }, 400);
-        }
-
-        const octokit = new Octokit({ auth: env.GITHUB_TOKEN });
-        const owner = env.GITHUB_OWNER || "kniajevich";
-
-        const existingMd = await readExistingFile(octokit, owner, repo, path, branch);
-        const runInfo = logTail
-          ? null
-          : await fetchLatestFailedRun(octokit, owner, repo, branch);
-
-        const markdown = buildHandoffMarkdown({
-          owner,
-          repo,
-          branch,
-          activeTask,
-          greenSummary,
-          runInfo,
-          logTail: logTail || runInfo?.logTail || "",
-          existingMd
-        });
-
-        const files = [{ path, content: markdown }];
-
-        if (!commit) {
-          return jsonResponse({
-            success: true,
-            dry_run: true,
-            commit: false,
-            path,
-            failed_run: runInfo,
-            markdown,
-            suggested_files: files
-          });
-        }
-
-        const commitResult = await commitFiles(
-          octokit,
-          owner,
-          repo,
-          branch,
-          message || `chore: update ${path} via scaffold agent`,
-          files
-        );
-
-        return jsonResponse({
-          success: true,
-          dry_run: false,
-          commit: true,
-          path,
-          failed_run: runInfo,
-          ...commitResult
-        });
       } catch (err) {
         return jsonResponse({ error: err.message }, 500);
       }
